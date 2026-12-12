@@ -24,6 +24,7 @@
 |-----|------|-----------|---------|
 | 0.1 | 12/04/2026 | Aaron Bernardino (aaronber@microsoft.com) | Initial draft. |
 | 0.2 | 12/11/2026 | Aaron Bernardino (aaronber@microsoft.com) | Review: members per VRF, so a port can be in VLANs of several VRFs; the peer mark moves to the `sonic_ext` buffer side-band; decap-any members described; up to 1024 members; vslib reports `SOFTWARE` as the only protection mode. |
+| 0.3 | 12/12/2026 | Aaron Bernardino (aaronber@microsoft.com) | saivpp: a member whose VXLAN key another tunnel holds waits on its own while the rest are pushed; failed syncs are retried after each SAI request; an entry whose delete on its old interface fails keeps its tunnel references. |
 
 ---
 
@@ -637,13 +638,15 @@ changed, is out of step, or the sync is forced:
    sub-interfaces.
 5. `active` = committed path is `PROTECTION`.
 6. For each VRF, in OID order: choose its inner SMAC, then, for each group member in OID order, acquire
-   its protection tunnel for that VRF. Skip a member whose L3VNI maps for that VRF are not complete yet.
+   its protection tunnel for that VRF. Skip a member whose L3VNI maps for that VRF are not complete yet,
+   or whose VXLAN key another VPP tunnel holds; the other members are pushed without it.
 7. More than 1024 members over all VRFs: `SAI_STATUS_INSUFFICIENT_RESOURCES`.
 8. Call `vpp_sonic_ext_l2_protection_set`. If the port's VPP interface changed, delete the entry on the
-   old one, unless saivpp knows it can only be another bridge port's; a failed delete is logged and does
-   not fail the set.
+   old one, unless saivpp knows it can only be another bridge port's. A failed delete does not fail the
+   set; a later sync tries it again ([§8.4](#84-resync-triggers)).
 9. Release the old tunnel references only after the new ones are held, so a tunnel that the old and
-   new members share is not deleted in between.
+   new members share is not deleted in between. If the delete on the old interface failed, keep one
+   reference to each old tunnel as well, until a sync deletes the old entry.
 
 ### 8.3 VRF, tunnels and inner MACs
 
@@ -668,6 +671,8 @@ next hops, as in the Bridge-Port Protection HLD.
   One that already decapsulates into the same VRF is shared as it is.
 - A tunnel used by an L2VNI, or already decapsulating into another VRF, is refused
   (`SAI_STATUS_FAILURE`).
+- A tunnel whose VPP key another tunnel holds ([§8.6](#86-related-tunnel-fixes) item 3) is not
+  created. Only that member waits; it is added when the tunnel holding the key goes.
 - Releasing drops the reference and deletes the tunnel with its last user. A release that fails is
   retried on the next release and after every SAI create, remove or set request.
 
@@ -691,9 +696,14 @@ orchagent creates the objects in any order, so saivpp recomputes the entries whe
 | Router interfaces created; VLAN router interfaces removed; routes through a router interface; switch, VRF and VLAN router interface MACs | All (the VRFs and their inner MACs) |
 | A request that frees a VXLAN key a failed decap term or path waits for ([§8.6](#86-related-tunnel-fixes)) | All, after the decaps are retried (up to four passes) |
 
-Most triggers log a failed sync and leave the change for a later sync to push. A bridge port create or
-set, a group member create or set, or a tunnel MAC set, that a bridge port can't take is refused
-instead.
+A bridge port create or set, a group member create or set, or a tunnel MAC set, that a bridge port
+can't take is refused. For the other triggers, a failed sync is logged and its group is queued: saivpp
+syncs the group again after each SAI create, remove or set until the sync succeeds. A sync that fails
+with `SAI_STATUS_NOT_SUPPORTED`, `SAI_STATUS_INVALID_PARAMETER` or `SAI_STATUS_INSUFFICIENT_RESOURCES`
+is not queued, since it fails the same way until the SAI objects change, and that change syncs anyway.
+A failed forced sync also marks the entry out of step, so the retry pushes it even unchanged. A
+trigger that re-syncs all entries during a SAI request waits for the request to end, so the entries
+don't take tunnel references that the request's rollback may undo.
 
 ### 8.5 Error handling
 
@@ -709,7 +719,8 @@ rules:
    push's tunnel references, so the next sync pushes it again, even unchanged, or deletes it. Otherwise
    the new references are released. A successful sync releases the old references even while VPP may
    still hold an older entry on another interface (rule 5); VPP removes a deleted tunnel from every
-   entry ([§7.5](#75-lifecycle-and-validation)).
+   entry ([§7.5](#75-lifecycle-and-validation)). Only a failed delete of an entry the bridge port moved
+   away from keeps the old references too, until a sync deletes that entry.
 3. **Keep one VRF's frames off another VRF's L3VNI.** Each member carries only the frames of its own
    VRF ([§7.3](#73-node-algorithm)), so whatever entry VPP keeps after a failed sync, including the
    previous one or a push whose reply was lost, never sends a frame into another VRF. A forced sync that
@@ -738,8 +749,8 @@ They also apply without protection. Several change the protection path, so they 
    the key of a source-independent decap entry.
 2. When a tunnel's create reply is lost, saivpp tries to delete it by its key, unless saivpp holds that key.
 3. An IPv6 source-independent decap entry doesn't take the key of an exact tunnel to its local VTEP.
-   A decap term, a tunnel gaining decap or a path of an attached group waits and is retried when that
-   tunnel goes; a new route next hop, group member or group attachment that needs it fails.
+   A decap term, a tunnel gaining decap or a protection path waits and is retried when that tunnel
+   goes; a new route next hop that needs it fails.
 4. No tunnel to an unspecified or multicast VTEP (`SAI_STATUS_INVALID_PARAMETER`).
 5. Reply tags on feature queries, classify table, L2 classify bind, bridge join/leave and VXLAN tunnel
    requests; MAC aging and packet trimming wait for their own reply.
@@ -797,7 +808,7 @@ replies, and a model of VPP's VXLAN tunnel keys):
 |-------|-------|--------|
 | `BridgePortProtectionTest` | 8 (new) | Committed path, defaults, unsupported configurations, the protection mode capability, `SET_SWITCHOVER`/`ADMIN_MODE` equivalence. |
 | `SwitchVppBridgePortProtection` | 1 (new) | The checks go through the VPP dispatch. |
-| `SwitchVppBridgePortProtectionVpp` | 119 (new) | Entry programming and switchover; LAG to bond; inner MACs; feature off, missing or unanswered; members per VRF and VLAN changes across VRFs; the member limit; tunnel sharing with route next hops and refusal of L2VNI or other-VRF tunnels; rollback, lost replies and stale entries; held-key waits and retries. |
+| `SwitchVppBridgePortProtectionVpp` | 123 (new) | Entry programming and switchover; LAG to bond; inner MACs; feature off, missing or unanswered; members per VRF and VLAN changes across VRFs; the member limit; tunnel sharing with route next hops and refusal of L2VNI or other-VRF tunnels; rollback, lost replies and stale entries; held-key waits and retries. |
 | `SwitchVppTunnelNexthop` | added cases | The tunnel fixes of [§8.6](#86-related-tunnel-fixes). |
 | `SwitchVppDecapHostPath` | added cases | Decap host path teardown; BVI rejoin. |
 | `sai_vpp_xlate_tests` (`TestSaiVppXlate.c`) | added test functions | Request fields, reply tags and late replies, no free context, error mapping. |
@@ -842,6 +853,7 @@ EVPN between the leaves, and the orchagent and FRR changes of the Bridge-Port Pr
 | Peer identified by outer source | An outer IPv4 header with options is treated as from the peer. |
 | Same MTU on an ES's leaves | VPP doesn't copy the peer mark onto fragments it makes, so a fragmented peer frame can take one extra hop (not a loop). |
 | Convergence | A frame can take a second protection hop while the control plane converges ([§4.4](#44-loops-between-peers)). |
+| Retries ride on SAI requests | A failed sync, cleanup or release, or a member waiting for a VXLAN key, is tried again only by a later SAI create, remove or set ([§8.4](#84-resync-triggers)); saivpp has no retry timer. |
 | Bridge ports of type `PORT` only | As in the SAI model. |
 
 ### 10.2 VXLAN tunnel layer limits
@@ -885,7 +897,7 @@ this design; orchagent's usual configuration avoids several of them.
 |------|-------|
 | [sonic-platform-vpp#361](https://github.com/sonic-net/sonic-platform-vpp/pull/361) | This design: the `l2-protection` node, its tests and the `VPP_VERSION` bump. Draft. |
 | [sonic-sairedis#2257](https://github.com/sonic-net/sonic-sairedis/pull/2257) | This design: the common vslib protection state and mode capability. Draft. |
-| [sonic-sairedis#2255](https://github.com/sonic-net/sonic-sairedis/pull/2255) | This design: saivpp, with the tunnel fixes. Draft, stacked on #2198, #2229, #2197, #2120 and #2257 until they are rebased onto [#2236](https://github.com/sonic-net/sonic-sairedis/pull/2236). |
+| [sonic-sairedis#2255](https://github.com/sonic-net/sonic-sairedis/pull/2255) | This design: saivpp, with the tunnel fixes. Draft, based on master (with [#2236](https://github.com/sonic-net/sonic-sairedis/pull/2236)) and carrying the commits of #2198, #2229, #2197, #2120, #2257 and #2256 until they merge. |
 | [sonic-sairedis#2256](https://github.com/sonic-net/sonic-sairedis/pull/2256) | vslib port state notifications report no port error status. Found in the system tests; independent of this design. Draft. |
 | [sonic-sairedis#2198](https://github.com/sonic-net/sonic-sairedis/pull/2198), [#2229](https://github.com/sonic-net/sonic-sairedis/pull/2229) by [@rnwolfe](https://github.com/rnwolfe) | The saivpp change builds on them. Both open. |
 | [sonic-sairedis#2197](https://github.com/sonic-net/sonic-sairedis/pull/2197), [#2120](https://github.com/sonic-net/sonic-sairedis/pull/2120) by [@rnwolfe](https://github.com/rnwolfe) | Tagged port and LAG FDB entries, and LAG FDB flushes. The saivpp change doesn't need them to build, but the system tests in [§9.3](#93-system-tests) were run with them. Both open. |
